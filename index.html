@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BOCA DE URNA</title>
+<style>
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#0e262e,#1c6fa7);font-family:system-ui, -apple-system, "Segoe UI", Roboto, Arial; color:#fff;}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;}
+  /* accessibility hint (not visible) */
+  .sr-only{position:absolute;left:-9999px}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="sr-only" aria-hidden="true">Rosqueá pero cuidado con los votos cantados!.</div>
+
+<script>
+(() => {
+  // ---------- Init ----------
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const DPR = Math.max(1, window.devicePixelRatio || 1);
+
+  // Parties (saturated)
+  const COLORS = [
+    { id: 'amarillo', css: '#FFD600' },
+    { id: 'rojo',     css: '#FF3B30' },
+    { id: 'celeste',  css: '#00B8FF' },
+    { id: 'verde',    css: '#00C853' },
+    { id: 'violeta',  css: '#8E3BFF' }
+  ];
+
+  // Visual / gameplay constants
+  const PAPER_SIZE = 36;
+  const URN_W = 96, URN_H = 26;
+  const POWER_DURATION = 10;      // seconds for shooting
+  const SPAWN_INTERVAL = 0.45;
+  const POWER_CHANCE = 0.035;     // white sphere
+  const COLOR_SPHERE_CHANCE = 0.02; // colored sphere of chosen color (subtract 10)
+  const MAX_PAPERS = 260;
+  const BULLET_SPEED = -700;
+  const URN_SPEED = 520;
+
+  // State
+  let W = 800, H = 600;
+  let inMenu = true, running = false;
+  let lastTs = null;
+  let selectedColorId = null;
+  let durationSec = 60;
+  let timeLeft = 60;
+  let spawnTimer = 0;
+  let overlayRestartButton = null; // Used for final "INICIO" button (now goes to menu)
+
+  const urn = {
+    x: 200, y: 0, w: URN_W, h: URN_H,
+    vx: URN_SPEED, dir: 0,
+    powerActive: false, powerTime: 0,
+    shootCooldown: 0,
+    flashTimer: 0
+  };
+
+  let papers = [];   // falling items
+  let bullets = [];  // bullets
+  const counts = {}; COLORS.forEach(c => counts[c.id] = 0);
+
+  let menuHitboxes = { colorCircles: [], durationRects: [], startCircle: null };
+
+  // Music
+  const audio = new Audio('vote.mp3');
+  audio.loop = true;
+  let musicOn = false;
+
+  // ---------- Mensajes en pantalla ----------
+  // messageText: texto a mostrar; messageTimer: segundos restantes
+  let messageText = "";
+  let messageTimer = 0;
+
+  // ---------- Canvas sizing ----------
+  function fitCanvas(){
+    const sw = Math.max(360, window.innerWidth);
+    const sh = Math.max(420, window.innerHeight);
+    canvas.style.width = sw + 'px';
+    canvas.style.height = sh + 'px';
+    canvas.width = Math.floor(sw * DPR);
+    canvas.height = Math.floor(sh * DPR);
+    // Use transform so coordinates are CSS pixels
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    W = canvas.width / DPR;
+    H = canvas.height / DPR;
+    urn.y = H - 100;
+  }
+  window.addEventListener('resize', fitCanvas);
+  fitCanvas();
+
+  // ---------- Utilities ----------
+  const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+  function rnd(a,b){ return a + Math.random()*(b-a); }
+  function formatTime(s){ s = Math.max(0, Math.floor(s)); const mm = Math.floor(s/60), ss = s%60; return String(mm).padStart(2,'0') + ':' + String(ss).padStart(2,'0'); }
+  function roundRect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+  // ---------- Background: ondulante waves + gradient ----------
+  let bgTime = 0;
+  function drawOndulatingBackground(){
+    bgTime += 0.012;
+    // gradient base
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, '#1c6fa7');
+    g.addColorStop(1, '#0e262e');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    // overlay subtle waves (white) to simulate flag folds
+    ctx.globalAlpha = 0.08;
+    ctx.fillStyle = '#ffffff';
+    const amplitude = Math.max(6, Math.min(40, W/70));
+    const waveCount = 3;
+    for (let k=0;k<waveCount;k++){
+      const offsetY = H * (0.12 + k*0.2);
+      ctx.beginPath();
+      ctx.moveTo(0, H);
+      ctx.lineTo(0, offsetY);
+      const freq = 0.007 + k*0.004;
+      for (let x = 0; x <= W; x += 6){
+        const y = offsetY + Math.sin((x*freq) + bgTime*(1 + k*0.6)) * (amplitude + k*8);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(W, H);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  // ---------- Spawning ----------
+  function spawnFalling(){
+    if (papers.length >= MAX_PAPERS) return;
+    const baseX = rnd(24, W - 24 - PAPER_SIZE);
+    const r = Math.random();
+    if (r < COLOR_SPHERE_CHANCE && running && selectedColorId){
+      // colored sphere of chosen color that subtracts 10 when touched
+      papers.push({
+        type: 'colorSphere',
+        baseX, x: baseX, y: -PAPER_SIZE - rnd(0,140),
+        vy: rnd(90,160),
+        color: selectedColorId,
+        rot:0, rotSpeed:0, wobblePhase: Math.random()*Math.PI*2
+      });
+      return;
+    }
+    if (r < COLOR_SPHERE_CHANCE + POWER_CHANCE){
+      // white power sphere
+      papers.push({
+        type: 'power',
+        baseX, x: baseX, y: -PAPER_SIZE - rnd(0,160),
+        vy: rnd(90,210),
+        color: 'white',
+        rot:0, rotSpeed:0, wobblePhase: Math.random()*Math.PI*2
+      });
+      return;
+    }
+    // normal paper
+    const color = COLORS[Math.floor(Math.random()*COLORS.length)].id;
+    papers.push({
+      type: 'paper',
+      baseX, x: baseX, y: -PAPER_SIZE - rnd(0,140),
+      vy: rnd(100,240),
+      color,
+      rot: rnd(-0.4,0.4), rotSpeed: rnd(-1.0,1.0), wobblePhase: Math.random()*Math.PI*2
+    });
+  }
+
+  // ---------- Menu drawing ----------
+  function drawMenu(){
+    menuHitboxes = { colorCircles: [], durationRects: [], startCircle: null };
+    drawOndulatingBackground();
+
+    // Title and subtitle (light text)
+    ctx.fillStyle = 'rgba(255,255,255,0.96)';
+    ctx.font = '28px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('BOCA DE URNA', W/2, Math.max(56, H*0.12));
+    ctx.font = '16px system-ui';
+    ctx.fillText('Elegí partido y minutos de la partida', W/2, Math.max(92, H*0.12 + 34));
+
+    // Colors as circles (minimal)
+    const cx = W/2, cy = H/2;
+    const gap = Math.min(128, W / (COLORS.length + 1));
+    const radius = Math.min(40, gap/2 - 6);
+    const startX = cx - (COLORS.length - 1) * gap / 2;
+    for (let i=0;i<COLORS.length;i++){
+      const c = COLORS[i];
+      const x = startX + i*gap, y = cy - 40;
+      ctx.beginPath(); ctx.arc(x,y,radius+3,0,Math.PI*2); ctx.fillStyle = 'rgba(0,0,0,0.06)'; ctx.fill();
+      ctx.beginPath(); ctx.arc(x,y,radius,0,Math.PI*2); ctx.fillStyle = c.css; ctx.fill();
+      if (selectedColorId === c.id){
+        ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.96)'; ctx.stroke();
+      }
+      menuHitboxes.colorCircles.push({ x:x-radius, y:y-radius, w:radius*2, h:radius*2, id:c.id, cx:x, cy:y, r:radius });
+    }
+
+    // durations 1/3/5
+    const durations = [{label:'1',val:60},{label:'3',val:180},{label:'5',val:300}];
+    const durY = cy + 30, durGap = 92;
+    for (let i=0;i<durations.length;i++){
+      const dx = cx + (i-1)*durGap, dw = 66, dh = 44;
+      ctx.fillStyle = 'rgba(255,255,255,0.06)'; roundRect(ctx, dx - dw/2, durY - dh/2, dw, dh, 8); ctx.fill();
+      if (durationSec === durations[i].val){
+        ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.96)'; roundRect(ctx, dx - dw/2, durY - dh/2, dw, dh, 8); ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.96)'; ctx.font = '18px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(durations[i].label, dx, durY);
+      menuHitboxes.durationRects.push({ x: dx - dw/2, y: durY - dh/2, w: dw, h: dh, val: durations[i].val });
+    }
+
+    // Start circle if ready
+    if (selectedColorId && durationSec){
+      const sbR = 38, sbX = cx, sbY = durY + 118;
+      ctx.beginPath(); ctx.arc(sbX, sbY, sbR+3, 0, Math.PI*2); ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fill();
+      ctx.beginPath(); const s = 16; ctx.moveTo(sbX - s/2, sbY - s); ctx.lineTo(sbX - s/2, sbY + s); ctx.lineTo(sbX + s, sbY); ctx.closePath();
+      ctx.fillStyle = 'rgba(255,255,255,0.96)'; ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.96)'; ctx.beginPath(); ctx.arc(sbX,sbY,sbR,0,Math.PI*2); ctx.stroke();
+      menuHitboxes.startCircle = { x: sbX - sbR, y: sbY - sbR, w: sbR*2, h: sbR*2, cx: sbX, cy: sbY, r: sbR };
+    }
+
+    // music button
+    drawMusicButton();
+
+    // footer hint
+    ctx.fillStyle = 'rgba(255,255,255,0.08)'; roundRect(ctx, 16, H - 68, 440, 44, 8); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.96)'; ctx.font = '12px system-ui'; ctx.textAlign = 'left';
+    ctx.fillText('Rosqueá pero cuidado con los votos cantados!', 28, H - 68 + 28);
+  }
+
+  // ---------- Menu hit handling ----------
+  function pointInRect(px,py,rect){ return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h; }
+  function pointInCircle(px,py,circ){ const dx = px - circ.cx, dy = py - circ.cy; return dx*dx + dy*dy <= circ.r * circ.r; }
+
+  function handleMenuPointer(px,py){
+    if (musicButtonHit(px,py)){ toggleMusic(); return; }
+    for (const c of menuHitboxes.colorCircles) if (pointInCircle(px,py,{cx:c.cx,cy:c.cy,r:c.r})){ selectedColorId = c.id; return; }
+    for (const d of menuHitboxes.durationRects) if (pointInRect(px,py,d)){ durationSec = d.val; timeLeft = durationSec; return; }
+    if (menuHitboxes.startCircle && pointInCircle(px,py,menuHitboxes.startCircle)){
+      if (!selectedColorId) return;
+      startGame();
+    }
+  }
+
+  // ---------- Start / Restart / End ----------
+  function startGame(){
+    // ensure music plays on user interaction
+    if (!musicOn){
+      audio.play().then(()=>{ musicOn = true; }).catch(()=>{ musicOn = false; });
+    }
+    inMenu = false;
+    running = true;
+    lastTs = null;
+    spawnTimer = 0;
+    papers = []; bullets = [];
+    for (const k of Object.keys(counts)) counts[k] = 0;
+    urn.x = (W - urn.w)/2;
+    urn.powerActive = false; urn.powerTime = 0; urn.shootCooldown = 0; urn.flashTimer = 0;
+    timeLeft = durationSec;
+    overlayRestartButton = null;
+    // reset messages
+    messageText = "";
+    messageTimer = 0;
+  }
+
+  function restartGameKeepSelection(){
+    startGame();
+  }
+
+  function endGame(){
+    running = false;
+  }
+
+  // ---------- Input handling ----------
+  // convert client coords to canvas CSS pixels; we use CSS pixels because ctx is transform-scaled
+  function toCanvasCoords(clientX, clientY){
+    const rect = canvas.getBoundingClientRect();
+    const mx = (clientX - rect.left);
+    const my = (clientY - rect.top);
+    return { x: mx, y: my };
+  }
+
+  let pointerHeld = false;
+  canvas.addEventListener('pointerdown', e => {
+    const p = toCanvasCoords(e.clientX, e.clientY);
+    pointerHeld = true;
+    if (inMenu){ handleMenuPointer(p.x, p.y); return; }
+    // overlay restart (final results INICIO button) -> go to menu principal
+    if (!running && overlayRestartButton){
+      const dx = p.x - overlayRestartButton.cx, dy = p.y - overlayRestartButton.cy;
+      if (dx*dx + dy*dy <= overlayRestartButton.r * overlayRestartButton.r){
+        // go back to menu (do NOT restart the game immediately)
+        inMenu = true;
+        running = false;
+        overlayRestartButton = null;
+        return;
+      }
+    }
+    if (musicButtonHit(p.x,p.y)){ toggleMusic(); return; }
+    // if power active -> shoot on tap
+    if (urn.powerActive){ shootBullet(); return; }
+    // move while pressed: half-screen rule
+    urn.dir = (p.x < W/2) ? -1 : 1;
+  }, { passive: true });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!pointerHeld) return;
+    const p = toCanvasCoords(e.clientX, e.clientY);
+    if (!inMenu && running) urn.dir = (p.x < W/2) ? -1 : 1;
+  }, { passive: true });
+
+  canvas.addEventListener('pointerup', e => { pointerHeld = false; if (!inMenu) urn.dir = 0; }, { passive: true });
+  canvas.addEventListener('pointercancel', e => { pointerHeld = false; if (!inMenu) urn.dir = 0; }, { passive: true });
+
+  // keyboard
+  const keyState = { left:false, right:false };
+  window.addEventListener('keydown', e => {
+    if (inMenu) return;
+    if (!running) return;
+    if (e.key === 'ArrowLeft'){ keyState.left = true; urn.dir = -1; }
+    else if (e.key === 'ArrowRight'){ keyState.right = true; urn.dir = 1; }
+    else if ((e.key === 'ArrowUp' || e.key === ' ') && urn.powerActive){ shootBullet(); }
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft'){ keyState.left = false; if (!keyState.right) urn.dir = 0; }
+    if (e.key === 'ArrowRight'){ keyState.right = false; if (!keyState.left) urn.dir = 0; }
+  });
+
+  // ---------- Shooting ----------
+  function shootBullet(){
+    if (urn.shootCooldown > 0) return;
+    bullets.push({ x: urn.x + urn.w/2 - 6, y: urn.y - 14, w: 12, h: 14, vy: BULLET_SPEED });
+    urn.shootCooldown = 0.18;
+  }
+
+  // ---------- Music button ----------
+  let musicButtonArea = null;
+  function drawMusicButton(){
+    const r = 18;
+    const cx = W - 14 - r, cy = 14 + r;
+    ctx.beginPath(); ctx.arc(cx, cy, r+4, 0, Math.PI*2); ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fill();
+    ctx.fillStyle = musicOn ? '#ffffff' : 'rgba(255,255,255,0.7)';
+    ctx.beginPath();
+    ctx.moveTo(cx - 8, cy - 6); ctx.lineTo(cx - 2, cy - 6); ctx.lineTo(cx + 4, cy - 12); ctx.lineTo(cx + 4, cy + 12); ctx.lineTo(cx - 2, cy + 6); ctx.lineTo(cx - 8, cy + 6); ctx.closePath();
+    ctx.fill();
+    if (musicOn){ ctx.beginPath(); ctx.arc(cx + 6, cy, 8, -0.75, 0.75); ctx.lineWidth = 1.6; ctx.strokeStyle = '#ffffff'; ctx.stroke(); }
+    else { ctx.beginPath(); ctx.moveTo(cx + 7, cy - 7); ctx.lineTo(cx + 12, cy + 6); ctx.moveTo(cx + 12, cy - 7); ctx.lineTo(cx + 7, cy + 6); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.stroke(); }
+    musicButtonArea = { cx, cy, r: r + 6 };
+  }
+  function musicButtonHit(px,py){ if (!musicButtonArea) return false; const dx = px - musicButtonArea.cx, dy = py - musicButtonArea.cy; return dx*dx + dy*dy <= musicButtonArea.r * musicButtonArea.r; }
+  function toggleMusic(){
+    if (!musicOn){ audio.play().then(()=>{ musicOn = true; }).catch(()=>{ musicOn = false; }); }
+    else { audio.pause(); musicOn = false; }
+  }
+
+  // ---------- Update ----------
+  function update(dt){
+    if (!running) return;
+    spawnTimer += dt;
+    if (spawnTimer >= SPAWN_INTERVAL){ spawnTimer = 0; spawnFalling(); }
+
+    // move urn
+    urn.x += urn.vx * urn.dir * dt;
+    urn.x = clamp(urn.x, 8, W - urn.w - 8);
+
+    // update bullets and papers
+    for (let b of bullets) b.y += b.vy * dt;
+    for (let p of papers){
+      p.wobblePhase = (p.wobblePhase || 0) + dt * 2.2;
+      p.x = p.baseX + Math.sin(p.wobblePhase) * (p.drift || 8);
+      p.y += p.vy * dt;
+      p.rot = (p.rot || 0) + (p.rotSpeed || 0) * dt * 0.6;
+    }
+
+    urn.shootCooldown = Math.max(0, urn.shootCooldown - dt);
+    if (urn.powerActive){ urn.powerTime -= dt; if (urn.powerTime <= 0){ urn.powerActive = false; urn.powerTime = 0; messageText = ""; messageTimer = 0; } }
+    if (urn.flashTimer > 0) urn.flashTimer = Math.max(0, urn.flashTimer - dt);
+
+    // urn collects items
+    for (let i = papers.length - 1; i >= 0; i--){
+      const p = papers[i];
+      if (p.y + PAPER_SIZE >= urn.y && p.y <= urn.y + urn.h && p.x + PAPER_SIZE >= urn.x && p.x <= urn.x + urn.w){
+        if (p.type === 'power'){
+          urn.powerActive = true; urn.powerTime = POWER_DURATION; urn.flashTimer = 0.9;
+          // Show message for duration of power
+          messageText = "PODER DE ROSCA";
+          messageTimer = POWER_DURATION;
+        } else if (p.type === 'colorSphere'){
+          counts[p.color] = (counts[p.color] || 0) - 10;
+          urn.flashTimer = 0.6;
+          // Short message
+          messageText = "VOTO CANTADO";
+          messageTimer = 1.0;
+        } else if (p.type === 'paper'){
+          counts[p.color] = (counts[p.color] || 0) + 1;
+        }
+        papers.splice(i,1);
+      } else if (p.y > H + PAPER_SIZE){
+        papers.splice(i,1);
+      }
+    }
+
+    // bullets vs papers
+    for (let i = bullets.length - 1; i >= 0; i--){
+      const b = bullets[i];
+      let removed = false;
+      for (let j = papers.length - 1; j >= 0; j--){
+        const p = papers[j];
+        if (!(b.x + b.w < p.x || b.x > p.x + PAPER_SIZE || b.y + b.h < p.y || b.y > p.y + PAPER_SIZE)){
+          papers.splice(j,1); removed = true; break;
+        }
+      }
+      if (removed || b.y + b.h < -40) bullets.splice(i,1);
+    }
+
+    // time
+    timeLeft -= dt;
+    if (timeLeft <= 0){ timeLeft = 0; endGame(); }
+
+    // update message timer
+    if (messageTimer > 0){
+      messageTimer -= dt;
+      if (messageTimer <= 0){
+        messageTimer = 0;
+        messageText = "";
+      }
+    }
+  }
+
+  // ---------- Draw ----------
+  function drawMenuFrame(){
+    drawMenu();
+  }
+
+  function drawGameFrame(){
+    drawOndulatingBackground();
+
+    // draw falling items
+    for (const p of papers){
+      ctx.save();
+      ctx.translate(p.x + PAPER_SIZE/2, p.y + PAPER_SIZE/2);
+      ctx.rotate(p.rot || 0);
+      if (p.type === 'power'){
+        // white luminous sphere (no icon inside)
+        const pulse = 0.7 + 0.3 * Math.sin(Date.now()/130);
+        const r = PAPER_SIZE/2;
+        const g = ctx.createRadialGradient(0,0,2, 0,0, r*1.6);
+        g.addColorStop(0, `rgba(255,255,255,${0.98 * pulse})`);
+        g.addColorStop(0.6, `rgba(255,245,210,${0.82 * pulse})`);
+        g.addColorStop(1, `rgba(255,200,120,0.14)`);
+        ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fillStyle = g; ctx.fill();
+        ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.stroke();
+      } else if (p.type === 'colorSphere'){
+        // plain sphere of chosen color
+        const col = COLORS.find(c => c.id === p.color) || COLORS[0];
+        const r = PAPER_SIZE/2;
+        const g = ctx.createRadialGradient(-4,-4,2,0,0,r*1.4);
+        g.addColorStop(0, col.css);
+        g.addColorStop(1, 'rgba(255,255,255,0.12)');
+        ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fillStyle = g; ctx.fill();
+        ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(0,0,0,0.08)'; ctx.stroke();
+      } else {
+        const colorObj = COLORS.find(c => c.id === p.color) || COLORS[0];
+        ctx.fillStyle = colorObj.css;
+        ctx.fillRect(-PAPER_SIZE/2, -PAPER_SIZE/2, PAPER_SIZE, PAPER_SIZE);
+        ctx.lineWidth = 0.8; ctx.strokeStyle = 'rgba(0,0,0,0.12)'; ctx.strokeRect(-PAPER_SIZE/2, -PAPER_SIZE/2, PAPER_SIZE, PAPER_SIZE);
+      }
+      ctx.restore();
+    }
+
+    // urn (pink when power active)
+    ctx.save();
+    if (urn.powerActive || urn.flashTimer > 0){
+      const brighten = 0.8 + 0.6 * (urn.flashTimer > 0 ? (urn.flashTimer / 0.9) : 1.0);
+      const g = ctx.createLinearGradient(urn.x, urn.y, urn.x + urn.w, urn.y + urn.h);
+      g.addColorStop(0, `rgba(255,153,204,${0.85 * brighten})`);
+      g.addColorStop(1, `rgba(255,200,230,${0.9 * brighten})`);
+      ctx.fillStyle = g;
+    } else {
+      const g = ctx.createLinearGradient(urn.x, urn.y, urn.x + urn.w, urn.y + urn.h);
+      g.addColorStop(0, 'rgba(255,255,255,0.98)');
+      g.addColorStop(1, 'rgba(245,245,245,0.92)');
+      ctx.fillStyle = g;
+    }
+    roundRect(ctx, urn.x, urn.y, urn.w, urn.h, 12); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.12)'; roundRect(ctx, urn.x + 10, urn.y + 6, urn.w - 20, 6, 4); ctx.fill();
+    ctx.restore();
+
+    // bullets (pink)
+    for (const b of bullets){ ctx.fillStyle = '#FF66CC'; ctx.fillRect(b.x, b.y, b.w, b.h); }
+
+    // counters: numbers only, colored (tamaño aumentado)
+    ctx.font = 'bold 22px system-ui';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    let ty = 16 + 10; // ajustar posición inicial si hace falta
+    for (const c of COLORS){
+      ctx.fillStyle = c.css;
+      ctx.fillText(String(counts[c.id] || 0), 12, ty);
+      ty += 34; // más separación para evitar solapamientos
+    }
+
+    // top-right: time and music button
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.96)'; ctx.font = '16px system-ui';
+    ctx.fillText(`Tiempo: ${formatTime(Math.ceil(timeLeft))}`, W - 12, 20);
+    if (urn.powerActive) { ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.fillText(`DISPARO: ${Math.ceil(urn.powerTime)}s`, W - 12, 44); }
+    drawMusicButton();
+
+    // ---------- Mensaje flotante (no pausa) ----------
+    if (messageText && messageTimer > 0){
+      ctx.save();
+      ctx.font = 'bold 32px system-ui';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      // slight fade when near end
+      const alpha = Math.min(1, messageTimer > 1 ? 1 : messageTimer);
+      ctx.fillStyle = `rgba(255,255,255,${0.95 * alpha})`;
+      ctx.fillText(messageText, W / 2, H * 0.22);
+      ctx.restore();
+    }
+
+    // final overlay (resultados)
+    if (!running && timeLeft <= 0){
+      ctx.fillStyle = 'rgba(6,39,51,0.24)'; ctx.fillRect(0,0,W,H);
+      const pw = Math.min(640, W - 80), ph = Math.min(420, H - 120);
+      const px = (W - pw)/2, py = (H - ph)/2;
+      // PANEL BLANCO: opacidad reducida
+      roundRect(ctx, px, py, pw, ph, 14); ctx.fillStyle = 'rgba(255,255,255,0.82)'; ctx.fill();
+
+      ctx.fillStyle = '#062733'; ctx.font = '20px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText('Resultado', px + pw/2, py + 38);
+
+      // --- Gráfico de barras (SOLO BARRAS DE COLORES, SIN NOMBRES NI NÚMEROS) ---
+      const arr = Object.keys(counts).map(k => ({ id:k, v:counts[k] }));
+      const chartW = Math.min(520, pw - 80);
+      const chartH = 220;
+      const chartX = px + (pw - chartW)/2;
+      const chartY = py + 86;
+      const barGap = 18;
+      const barCount = arr.length;
+      const barW = (chartW - (barGap * (barCount - 1))) / barCount;
+      const maxV = Math.max(1, ...arr.map(a=>a.v));
+      // subtle chart background
+      ctx.fillStyle = 'rgba(6,39,51,0.04)';
+      roundRect(ctx, chartX - 6, chartY - 6, chartW + 12, chartH + 12, 8); ctx.fill();
+
+      for (let i = 0; i < arr.length; i++){
+        const item = arr[i];
+        const colorObj = COLORS.find(c => c.id === item.id) || COLORS[0];
+        const bx = chartX + i * (barW + barGap);
+        const normalized = (item.v) / maxV;
+        const bh = Math.round(normalized * chartH);
+        const by = chartY + chartH - bh;
+        // only draw the colored bar (no counts, no labels)
+        ctx.fillStyle = colorObj.css;
+        roundRect(ctx, bx, by, barW, bh, 6); ctx.fill();
+      }
+
+      // INICIO button (returns to menu)
+      const cbR = 40, cbX = px + pw/2, cbY = py + ph - 60;
+      ctx.beginPath(); ctx.arc(cbX, cbY, cbR+6, 0, Math.PI*2); ctx.fillStyle = 'rgba(6,39,51,0.06)'; ctx.fill();
+      ctx.fillStyle = '#062733';
+      ctx.beginPath(); ctx.arc(cbX, cbY-2, 18, -Math.PI*1.1, -Math.PI*0.2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(cbX + 12, cbY - 18); ctx.lineTo(cbX + 18, cbY - 10); ctx.lineTo(cbX + 8, cbY - 10); ctx.closePath(); ctx.fill();
+      ctx.font = '16px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('INICIO', cbX, cbY + 2);
+      overlayRestartButton = { cx: cbX, cy: cbY, r: cbR };
+    }
+  }
+
+  // ---------- Main loop ----------
+  function loop(ts){
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    if (running) update(dt);
+    if (inMenu) drawMenu();
+    else drawGameFrame();
+    requestAnimationFrame(loop);
+  }
+
+  // Start loop
+  drawMenu(); // initial
+  requestAnimationFrame(loop);
+
+  // ---------- Click handling for overlay restart & menu items ----------
+  canvas.addEventListener('click', e => {
+    const p = toCanvasCoords(e.clientX, e.clientY);
+    if (!running && overlayRestartButton){
+      const dx = p.x - overlayRestartButton.cx, dy = p.y - overlayRestartButton.cy;
+      if (dx*dx + dy*dy <= overlayRestartButton.r * overlayRestartButton.r){
+        // Go back to menu principal (do not auto-restart game)
+        inMenu = true;
+        running = false;
+        overlayRestartButton = null;
+        return;
+      }
+    }
+  }, { passive: true });
+
+  // Helper convert (kept single definition)
+  function toCanvasCoords(clientX, clientY){
+    const rect = canvas.getBoundingClientRect();
+    return { x: (clientX - rect.left), y: (clientY - rect.top) };
+  }
+
+})();
+</script>
+</body>
+</html>
